@@ -7,7 +7,7 @@
 Static malware triage for APKs with no JVM, no apktool, and no Java tooling.
 
 ![Language](https://img.shields.io/badge/language-C3-blue)
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20-lightgrey)
 ![Analysis](https://img.shields.io/badge/analysis-static%20only-success)
 ![Status](https://img.shields.io/badge/status-experimental-orange)
 
