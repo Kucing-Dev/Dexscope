@@ -1,0 +1,8 @@
+out/
+build/
+.apk
+.xapk
+.dex
+.json
+!project.json
+

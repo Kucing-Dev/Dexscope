@@ -1,0 +1,12 @@
+{
+  "langrev": "1",
+  "authors": ["dexscope"],
+  "version": "1.0.0",
+  "sources": ["src/**"],
+  "targets": {
+    "dexscope": {
+      "type": "executable",
+      "opt": "O2"
+    }
+  }
+}
