@@ -5,7 +5,7 @@ import dexscope::sys;
 // ---------------------------------------------------------------------------
 //  Toolkit CLI modern: truecolor, gradient, kartu berbingkai, badge severity,
 //  gauge risiko, tabel berkolom. Semua teks dari sampel disanitasi (sys::clean)
-//  agar tidak bisa menyuntikkan escape sequence ke terminal analis.
+//  so they cannot inject escape sequences into the analyst terminal.
 // ---------------------------------------------------------------------------
 
 const usz WIDTH = 90;
@@ -157,10 +157,10 @@ fn void banner()
     nl();
     io::print("  ");
     put(C_TEXT, "Android DEX Bytecode & Manifest Inspector");
-    put(C_DIM, "  ·  v1.0.0  ·  pure C3, tanpa JVM");
+    put(C_DIM, "  ·  v2.0.0  ·  pure C3, zero JVM");
     nl();
     io::print("  ");
-    put(C_DIM, "analisis statis — sampel tidak pernah dieksekusi");
+    put(C_DIM, "static analysis only — the sample is never executed");
     nl();
 }
 

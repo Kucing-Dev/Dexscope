@@ -1,6 +1,7 @@
 module dexscope::dex;
 import dexscope::sys;
 import dexscope::rules;
+import dexscope::decode;
 
 // ---------------------------------------------------------------------------
 //  Inspektor DEX: header + checksum Adler32, tabel string/type/method, class_data,
@@ -38,6 +39,8 @@ struct Dex
     uint ntype;
     uint meth_off;
     uint nmeth;
+    uint field_off;
+    uint nfield;
 }
 
 fn String Dex.str(&self, uint idx)
@@ -72,6 +75,42 @@ fn String Dex.method_name(&self, uint midx)
 {
     uint sidx = sys::rd32(self.d, (usz)self.meth_off + (usz)midx * 8 + 4);
     return self.str(sidx);
+}
+
+fn String Dex.field_ref(&self, uint idx)
+{
+    if (idx >= self.nfield) return "";
+    usz base = (usz)self.field_off + (usz)idx * 8;
+    String cls = self.type_name(sys::rd16(self.d, base));
+    String ty = self.type_name(sys::rd16(self.d, base + 2));
+    String nm = self.str(sys::rd32(self.d, base + 4));
+    return sys::cat(cls, "->", nm, ":", ty);
+}
+
+fn String Dex.method_ref(&self, uint idx)
+{
+    if (idx >= self.nmeth) return "";
+    return sys::cat(self.type_name(self.method_class(idx)), "->", self.method_name(idx));
+}
+
+fn bool open_ctx(char[] d, Dex* dx)
+{
+    if (d.len < 0x70) return false;
+    if (d[0] != 'd' || d[1] != 'e' || d[2] != 'x' || d[3] != '\n') return false;
+    dx.d = d;
+    dx.nstr = sys::rd32(d, 56);
+    dx.str_off = sys::rd32(d, 60);
+    dx.ntype = sys::rd32(d, 64);
+    dx.type_off = sys::rd32(d, 68);
+    dx.nfield = sys::rd32(d, 80);
+    dx.field_off = sys::rd32(d, 84);
+    dx.nmeth = sys::rd32(d, 88);
+    dx.meth_off = sys::rd32(d, 92);
+    if ((usz)dx.str_off + (usz)dx.nstr * 4 > d.len) dx.nstr = 0;
+    if ((usz)dx.type_off + (usz)dx.ntype * 4 > d.len) dx.ntype = 0;
+    if ((usz)dx.field_off + (usz)dx.nfield * 8 > d.len) dx.nfield = 0;
+    if ((usz)dx.meth_off + (usz)dx.nmeth * 8 > d.len) dx.nmeth = 0;
+    return true;
 }
 
 fn uint uleb(char[] d, usz* p)
@@ -216,7 +255,17 @@ fn bool parse(char[] d, String name, DexInfo* info)
     }
 
     // 2) pindai string pool untuk IOC (URL, IP, perintah shell, anti-analisis...)
-    for (uint i = 0; i < dx.nstr; i++) rules::scan_string(dx.str(i));
+    for (uint i = 0; i < dx.nstr; i++)
+    {
+        String s = dx.str(i);
+        rules::scan_string(s);
+        decode::Decoded dd = decode::inspect(s);
+        if (dd.ok)
+        {
+            rules::add_ioc(dd.kind, dd.text, dd.sev);
+            if (sys::starts(dd.kind, "Decoded")) rules::scan_string(dd.text);
+        }
+    }
 
     // 3) telusuri class_defs -> class_data -> code_item -> instruksi
     for (uint ci = 0; ci < nclass; ci++)

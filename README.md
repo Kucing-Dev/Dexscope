@@ -1,47 +1,43 @@
-# dexscope — Android DEX Bytecode & Manifest Inspector (C3)
+# dexscope - Android DEX Bytecode & Manifest Inspector (C3)
 
-Mengekstrak dan mem-parsing `classes.dex` serta `AndroidManifest.xml` biner langsung dari arsip APK,
-**tanpa alat berbasis Java** (tanpa apktool/aapt/dex2jar/JVM). Murni C3 + libc.
+Extracts and parses `classes.dex` and the binary `AndroidManifest.xml` straight from an APK, with
+**no Java-based tooling** (no apktool / aapt / dex2jar / JVM). Pure C3 + libc.
 
 ## Build
 ```
-c3c build            # memakai project.json  -> build/dexscope
-# atau
-c3c compile src/*.c3 -o dexscope
-```
-Target: C3 0.7.x. Terminal: truecolor + UTF-8 (Windows Terminal / iTerm2 / kitty / gnome-terminal).
-
-## Pakai
-```
-dexscope sample.apk                 # laporan lengkap
-dexscope sample.apk -m              # + dump AndroidManifest.xml berwarna
-dexscope sample.apk -s              # + seluruh IOC string pool
-dexscope sample.apk -j > out.json   # JSON untuk pipeline
-dexscope sample.apk -x classes.dex -o classes.dex   # ekstrak entri tanpa unzip
-NO_COLOR=1 dexscope sample.apk      # atau --no-color
+c3c build            # output: out/dexscope
 ```
 
-## Arsitektur (src/)
-| berkas | fungsi |
-|---|---|
-| `sys.c3` | binding libc minimal, pembaca byte aman-OOB, helper string, sanitasi UTF-8 terminal |
-| `inflate.c3` | decoder DEFLATE (RFC 1951) buatan sendiri |
-| `zip.c3` | EOCD → central directory → ekstraksi; deteksi nama ganda, kompresi aneh, enkripsi, signing block |
-| `axml.c3` | parser Android Binary XML (string pool UTF-8/16, resource map, atribut, komponen, intent-filter) |
-| `dex.c3` | header + Adler32, tabel string/type/method, class_data, **walker bytecode Dalvik** + xref pemanggil API |
-| `rules.c3` | basis aturan: izin, API sensitif, pola IOC, skor |
-| `analyzer.c3` | orkestrasi, probe payload (DEX/ELF/APK tersembunyi, entropi χ²), korelasi profil perilaku |
-| `report.c3`, `ui.c3` | UI CLI modern + keluaran JSON |
-| `sha.c3` | SHA-256 |
+## Usage
+```
+dexscope app.apk                       # full report
+dexscope app.apk -m                    # + decoded AndroidManifest.xml
+dexscope app.apk -s                    # + every IOC from the string pool
+dexscope app.apk -c all                # list classes (or -c com/example)
+dexscope app.apk -d sendTextMessage    # disassemble matching methods
+dexscope app.apk -d Lcom/x/Y; -n 50    # up to 50 methods
+dexscope bundle.xapk                   # XAPK / APKS / APKM bundles are unwrapped automatically
+dexscope -b ~/samples                  # batch: whole folder (or: -b a.apk b.xapk ...)
+dexscope app.apk -j > report.json      # JSON
+dexscope app.apk -x classes.dex -o c.dex
+NO_COLOR=1 dexscope app.apk            # or --no-color
+```
 
-## Deteksi
-- **Manifest**: izin berbahaya, AccessibilityService, Device Admin, NotificationListener, SMS_RECEIVED + priority,
-  boot persistence, tanpa launcher, debuggable, targetSdk lama, atribut dikaburkan (dipulihkan via resource-ID).
-- **Bytecode**: xref SMS, DexClassLoader/InMemoryDexClassLoader, Runtime.exec, refleksi, DevicePolicyManager,
-  anti-debug, kripto, dll. + rasio identifier terobfuscate, checksum DEX.
-- **Arsip**: duplikat nama, metode kompresi non-standar, entri terenkripsi, payload tertanam, APK tak bertanda tangan.
-- **Profil**: SMS stealer, banking trojan, dropper, locker, stalkerware, packer stub.
+## Features
+- **Manifest (AXML)**: permissions, components, intent-filters, obfuscated attribute recovery via resource IDs.
+- **DEX**: header + Adler32, string/type/method tables, class data, Dalvik bytecode walker with API xrefs.
+- **Disassembler**: all Dalvik instruction formats, resolves strings / types / fields / methods, flags sensitive API calls.
+- **String decoding**: Base64, hex and single-byte XOR strings; DEX/ELF/ZIP payloads hidden behind them.
+- **Archive checks**: duplicate names, odd compression, encrypted entries, embedded / XOR / Base64 payloads, entropy.
+- **XAPK / APKS**: auto-detects split bundles and analyzes the base APK.
+- **Batch mode**: ranked summary table for many samples.
+- **Threat profiles**: SMS stealer, banker, RAT, botnet, ransomware, miner, clipper, dropper, packer, adware, ...
 
-## Keamanan
-Analisis statis saja; sampel tidak pernah dieksekusi. Semua string dari sampel disanitasi sebelum dicetak
-(anti terminal-escape-injection). Tetap analisis sampel nyata di VM terisolasi.
+## Layout (src/)
+`sys` libc + helpers - `inflate` DEFLATE - `zip` archive reader - `axml` manifest parser - `dex` DEX parser -
+`disasm` Dalvik disassembler - `decode` Base64/hex/XOR - `rules` detection rules - `analyzer` orchestration -
+`batch` multi-file mode - `report` / `ui` CLI rendering - `sha` SHA-256 - `main` CLI.
+
+## Safety
+Static analysis only; samples are never executed. All sample-derived text is sanitized before printing
+(terminal escape-injection safe). Analyze real malware inside an isolated VM.

@@ -14,6 +14,10 @@ extern fn CLong c_ftell(void* f) @cname("ftell");
 extern fn CInt c_fclose(void* f) @cname("fclose");
 extern fn void* c_calloc(usz n, usz size) @cname("calloc");
 extern fn char* c_getenv(char* name) @cname("getenv");
+extern fn void c_free(void* p) @cname("free");
+extern fn void* c_popen(char* cmd, char* mode) @cname("popen");
+extern fn CInt c_pclose(void* f) @cname("pclose");
+extern fn char* c_fgets(char* buf, CInt n, void* f) @cname("fgets");
 
 fn usz str_size()
 {
@@ -359,4 +363,42 @@ fn String fmt_size(ulong b)
     if (b < 1024) return cat(utoa(b, false), " B");
     if (b < 1048576) return fmt_unit(b, 1024, " KB");
     return fmt_unit(b, 1048576, " MB");
+}
+
+
+fn String clone_str(String s)
+{
+    char* dst = alloc(s.len);
+    for (usz i = 0; i < s.len; i++) dst[i] = s[i];
+    return view(dst, s.len);
+}
+
+// case-insensitive suffix test; suffix must be lowercase
+fn bool ends_ci(String s, String suffix)
+{
+    if (suffix.len > s.len) return false;
+    usz off = s.len - suffix.len;
+    for (usz i = 0; i < suffix.len; i++) if (lc(s[off + i]) != suffix[i]) return false;
+    return true;
+}
+
+// Lists APK/XAPK/APKS files in a directory (Linux/macOS: uses `find`).
+fn uint list_dir(String dir, String* dst, uint cap)
+{
+    if (has_char(dir, '\'') || cap == 0) return 0;
+    String cmd = cat("find '", dir, "' -maxdepth 1 -type f \\( -iname '*.apk' -o -iname '*.xapk' -o -iname '*.apks' -o -iname '*.apkm' \\) 2>/dev/null | sort");
+    void* f = c_popen(cmd.ptr, "r");
+    if (f == null) return 0;
+    char[2048] line;
+    uint n = 0;
+    while (n < cap && c_fgets(&line[0], 2048, f) != null)
+    {
+        usz len = 0;
+        while (len < 2048 && line[len] != 0 && line[len] != '\n') len++;
+        if (len == 0) continue;
+        dst[n] = dup(line[0:len]);
+        n++;
+    }
+    c_pclose(f);
+    return n;
 }

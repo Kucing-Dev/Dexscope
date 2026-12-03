@@ -6,9 +6,11 @@ import dexscope::rules;
 import dexscope::zip;
 import dexscope::axml;
 import dexscope::dex;
+import dexscope::decode;
 
 // ---------------------------------------------------------------------------
-//  Orkestrasi analisis: ZIP -> AXML -> DEX -> probe payload -> korelasi perilaku.
+//  Analysis orchestration: (XAPK/APKS unwrap) -> ZIP -> AXML -> DEX -> payload probe
+//  -> behaviour correlation.
 // ---------------------------------------------------------------------------
 
 const int S_INFO = 0;
@@ -25,14 +27,26 @@ struct Payload
     uint size;
 }
 
+struct BufRef
+{
+    char* p;
+}
+
+struct Raw
+{
+    char[] data;
+}
+
 String g_path;
 ulong g_size;
 String g_sha;
+String g_inner_sha;
 zip::Zip g_zip;
 bool g_zip_ok;
 char[] g_man_raw;
 axml::Manifest g_man;
 dex::DexInfo[16] g_dex;
+Raw[16] g_raw;
 uint g_ndex;
 uint g_nso;
 String[8] g_abis;
@@ -46,10 +60,86 @@ uint g_nprofiles;
 bool g_acc;
 bool g_admin;
 bool g_boot;
+bool g_notif;
+bool g_elf;
 bool g_hidden_dex;
 bool g_hidden_apk;
+int g_profile_max = -1;
+String g_profile_top;
+bool g_bundle;
+String g_inner_name;
+String[6] g_bundle_list;
+uint g_nbundle;
+uint g_bundle_total;
+BufRef[128] g_bufs;
+uint g_nbufs;
 
-// ---- util ---------------------------------------------------------------------
+// ---- memory management / state reset (used by batch mode) -------------------------
+
+fn char[] fetch(zip::Zip* z, zip::ZipEntry* e, usz limit)
+{
+    char[] b = zip::extract(z, e, limit);
+    if (b.len > 0 && e.method == 8 && g_nbufs < 128)
+    {
+        g_bufs[g_nbufs].p = b.ptr;
+        g_nbufs++;
+    }
+    return b;
+}
+
+fn void release()
+{
+    for (uint i = 0; i < g_nbufs; i++) sys::c_free(g_bufs[i].p);
+    g_nbufs = 0;
+}
+
+fn void reset()
+{
+    zip::Zip bz;
+    g_zip = bz;
+    axml::Manifest bm;
+    g_man = bm;
+    dex::DexInfo bd;
+    Raw braw;
+    for (uint i = 0; i < 16; i++)
+    {
+        g_dex[i] = bd;
+        g_raw[i] = braw;
+    }
+    rules::ApiHit bh;
+    for (uint i = 0; i < 64; i++) rules::g_hits[i] = bh;
+    char[] none;
+    g_man_raw = none;
+    g_ndex = 0;
+    g_nso = 0;
+    g_nabis = 0;
+    g_sig_v1 = false;
+    g_npayloads = 0;
+    g_probed = 0;
+    g_nprofiles = 0;
+    g_acc = false;
+    g_admin = false;
+    g_boot = false;
+    g_notif = false;
+    g_elf = false;
+    g_hidden_dex = false;
+    g_hidden_apk = false;
+    g_profile_max = -1;
+    g_profile_top = "";
+    g_bundle = false;
+    g_inner_name = "";
+    g_inner_sha = "";
+    g_nbundle = 0;
+    g_bundle_total = 0;
+    g_zip_ok = false;
+    rules::g_nfind = 0;
+    rules::g_nioc = 0;
+    rules::g_ioc_total = 0;
+    rules::g_url_total = 0;
+    rules::g_floor = 0;
+}
+
+// ---- util -----------------------------------------------------------------------------
 
 fn bool is_classes_dex(String n)
 {
@@ -65,9 +155,27 @@ fn bool has_perm(String p)
     return false;
 }
 
+fn uint ioc_kind_count(String prefix)
+{
+    uint n = 0;
+    for (uint i = 0; i < rules::g_nioc; i++)
+    {
+        if (sys::starts(rules::g_iocs[i].kind, prefix)) n++;
+    }
+    return n;
+}
+
 fn void profile(int sev, String name, String detail)
 {
-    rules::add(sev, "Profil", name, detail);
+    rules::add(sev, "Profile", name, detail);
+    if (sev > g_profile_max)
+    {
+        g_profile_max = sev;
+        g_profile_top = name;
+    }
+    if (sev >= 4 && rules::g_floor < 70) rules::g_floor = 70;
+    if (sev == 3 && rules::g_floor < 45) rules::g_floor = 45;
+    if (sev == 2 && rules::g_floor < 20) rules::g_floor = 20;
     if (g_nprofiles < 8)
     {
         g_profiles[g_nprofiles] = name;
@@ -85,7 +193,39 @@ fn void add_payload(String name, String kind, int sev, uint size)
     g_npayloads++;
 }
 
-// ---- tahap parsing ------------------------------------------------------------
+fn void note_payload_kind(String kind)
+{
+    if (sys::eq(kind, "DEX")) g_hidden_dex = true;
+    if (sys::eq(kind, "ELF")) g_elf = true;
+    if (sys::eq(kind, "ZIP/APK")) g_hidden_apk = true;
+}
+
+// ---- XAPK / APKS bundle handling -------------------------------------------------------
+
+fn zip::ZipEntry* pick_inner_apk(zip::Zip* z)
+{
+    zip::ZipEntry* best = null;
+    zip::ZipEntry* pref = null;
+    for (uint i = 0; i < z.count; i++)
+    {
+        zip::ZipEntry* e = &z.entries[i];
+        if (!sys::ends(e.name, ".apk")) continue;
+        g_bundle_total++;
+        if (g_nbundle < 6)
+        {
+            g_bundle_list[g_nbundle] = e.name;
+            g_nbundle++;
+        }
+        String base = sys::after_last(e.name, '/');
+        if (sys::eq(base, "base.apk") || sys::eq(base, "base-master.apk")) pref = e;
+        if (sys::starts(base, "split_config.") || sys::starts(base, "config.")) continue;
+        if (best == null || e.usize > best.usize) best = e;
+    }
+    if (pref != null) return pref;
+    return best;
+}
+
+// ---- parsing stages ----------------------------------------------------------------------
 
 fn void scan_entries()
 {
@@ -116,21 +256,21 @@ fn void parse_manifest()
     zip::ZipEntry* e = zip::find(&g_zip, "AndroidManifest.xml");
     if (e == null)
     {
-        rules::add(S_HIGH, "Manifest", "AndroidManifest.xml tidak ada", "Bukan APK valid, atau entri disembunyikan");
+        rules::add(S_HIGH, "Manifest", "AndroidManifest.xml is missing", "Not a valid APK, or the entry is hidden");
         return;
     }
-    g_man_raw = zip::extract(&g_zip, e, 64 * 1024 * 1024);
+    g_man_raw = fetch(&g_zip, e, 64 * 1024 * 1024);
     if (g_man_raw.len == 0)
     {
-        rules::add(S_HIGH, "Manifest", "Manifest tidak dapat diekstrak", "Metode kompresi / header lokal tidak standar (evasi parser)");
+        rules::add(S_HIGH, "Manifest", "Manifest could not be extracted", "Non-standard compression method / local header (parser evasion)");
         return;
     }
     if (!axml::parse(g_man_raw, &g_man, false))
     {
-        rules::add(S_HIGH, "Manifest", "Manifest gagal didekode", "Format AXML rusak atau sengaja dikaburkan");
+        rules::add(S_HIGH, "Manifest", "Manifest failed to decode", "Corrupt AXML or deliberately obfuscated");
         return;
     }
-    ui::step(sys::cat("AndroidManifest.xml didekode (AXML, ", sys::utoa(g_man.nstrings, true), " string)"));
+    ui::step(sys::cat("AndroidManifest.xml decoded (AXML, ", sys::utoa(g_man.nstrings, true), " strings)"));
 }
 
 fn void parse_dex_all()
@@ -139,18 +279,25 @@ fn void parse_dex_all()
     {
         zip::ZipEntry* e = &g_zip.entries[i];
         if (!is_classes_dex(e.name)) continue;
-        char[] data = zip::extract(&g_zip, e, 256 * 1024 * 1024);
+        char[] data = fetch(&g_zip, e, 256 * 1024 * 1024);
         if (data.len == 0)
         {
-            rules::add(S_HIGH, "DEX", e.name, "Gagal diekstrak (kompresi tak standar / terenkripsi / korup)");
+            rules::add(S_HIGH, "DEX", e.name, "Extraction failed (non-standard compression / encrypted / corrupt)");
             continue;
         }
-        if (dex::parse(data, e.name, &g_dex[g_ndex])) { g_ndex++; }
-        else { rules::add(S_HIGH, "DEX", e.name, "Magic DEX tidak valid / header rusak"); }
+        if (dex::parse(data, e.name, &g_dex[g_ndex]))
+        {
+            g_raw[g_ndex].data = data;
+            g_ndex++;
+        }
+        else
+        {
+            rules::add(S_HIGH, "DEX", e.name, "Invalid DEX magic / corrupt header");
+        }
     }
     ulong methods = 0;
     for (uint i = 0; i < g_ndex; i++) methods += g_dex[i].nmethods;
-    ui::step(sys::cat(sys::utoa(g_ndex, false), " berkas DEX dianalisis (", sys::utoa(methods, true), " method id, bytecode di-walk)"));
+    ui::step(sys::cat(sys::utoa(g_ndex, false), " DEX file(s) analyzed (", sys::utoa(methods, true), " method ids, bytecode walked)"));
 }
 
 fn bool probe_candidate(String n)
@@ -178,7 +325,7 @@ fn bool is_media_magic(char[] d)
     return false;
 }
 
-// Statistik chi-kuadrat distribusi byte (tanpa log). Data acak/terenkripsi ~ 255.
+// Chi-square statistic of the byte distribution (no logs needed). Random data ~ 255.
 fn double chi_square(char[] d)
 {
     usz n = d.len;
@@ -195,6 +342,55 @@ fn double chi_square(char[] d)
     return x;
 }
 
+fn void inspect_blob(zip::ZipEntry* e, char[] d)
+{
+    if (d[0] == 'd' && d[1] == 'e' && d[2] == 'x' && d[3] == '\n')
+    {
+        g_hidden_dex = true;
+        add_payload(e.name, "Hidden DEX", S_HIGH, e.usize);
+    }
+    else if (d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F')
+    {
+        g_elf = true;
+        add_payload(e.name, "Native ELF outside lib/", S_HIGH, e.usize);
+    }
+    else if (d[0] == 'P' && d[1] == 'K' && d[2] == 3 && d[3] == 4)
+    {
+        if (sys::ends(e.name, ".apk"))
+        {
+            g_hidden_apk = true;
+            add_payload(e.name, "Embedded APK (dropper)", S_HIGH, e.usize);
+        }
+        else
+        {
+            add_payload(e.name, "Embedded ZIP/JAR archive", S_MED, e.usize);
+        }
+    }
+    else
+    {
+        String b64 = decode::b64_blob_kind(d);
+        if (b64.len > 0)
+        {
+            note_payload_kind(b64);
+            add_payload(e.name, sys::cat("Base64-encoded ", b64, " payload"), S_HIGH, e.usize);
+        }
+        else
+        {
+            String xk = "";
+            uint key = decode::xor_magic(d, &xk);
+            if (key != 0)
+            {
+                note_payload_kind(xk);
+                add_payload(e.name, sys::cat("XOR-obfuscated ", xk, " payload (key 0x", sys::htoa(key, 2), ")"), S_HIGH, e.usize);
+            }
+            else if (!is_media_magic(d) && d.len >= 4096 && chi_square(d) < 330.0)
+            {
+                add_payload(e.name, "High-entropy blob (encrypted?)", S_MED, e.usize);
+            }
+        }
+    }
+}
+
 fn void probe_payloads()
 {
     ulong budget = 256 * 1024 * 1024;
@@ -207,56 +403,39 @@ fn void probe_payloads()
         budget -= e.usize;
         char[] d = zip::extract(&g_zip, e, 32 * 1024 * 1024);
         g_probed++;
-        if (d.len < 4) continue;
-        if (d[0] == 'd' && d[1] == 'e' && d[2] == 'x' && d[3] == '\n')
-        {
-            g_hidden_dex = true;
-            add_payload(e.name, "DEX tersembunyi", S_HIGH, e.usize);
-        }
-        else if (d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F')
-        {
-            add_payload(e.name, "ELF native di luar lib/", S_HIGH, e.usize);
-        }
-        else if (d[0] == 'P' && d[1] == 'K' && d[2] == 3 && d[3] == 4)
-        {
-            if (sys::ends(e.name, ".apk"))
-            {
-                g_hidden_apk = true;
-                add_payload(e.name, "APK tertanam (dropper)", S_HIGH, e.usize);
-            }
-            else { add_payload(e.name, "Arsip ZIP/JAR tertanam", S_MED, e.usize); }
-        }
-        else if (!is_media_magic(d) && d.len >= 4096 && chi_square(d) < 330.0)
-        {
-            add_payload(e.name, "Blob entropi tinggi (terenkripsi?)", S_MED, e.usize);
-        }
+        if (d.len >= 4) inspect_blob(e, d);
+        if (d.len > 0 && e.method == 8) sys::c_free(d.ptr);
     }
-    ui::step(sys::cat(sys::utoa(g_probed, false), " entri assets/raw diperiksa (magic + entropi)"));
+    ui::step(sys::cat(sys::utoa(g_probed, false), " assets/raw entries probed (magic, Base64, XOR, entropy)"));
 }
 
-// ---- evaluasi / korelasi --------------------------------------------------------
+// ---- evaluation / correlation -----------------------------------------------------------
 
 fn void evaluate_zip()
 {
+    if (g_bundle)
+    {
+        rules::add(S_INFO, "Archive", "Split bundle (XAPK / APKS) unwrapped", sys::cat("Analyzing ", g_inner_name, " (", sys::utoa(g_bundle_total, false), " APKs in bundle)"));
+    }
     if (g_zip.dup_names > 0)
     {
-        rules::add(S_MED, "Arsip", "Entri ZIP bernama ganda", sys::cat(sys::utoa(g_zip.dup_names, false), " nama duplikat: teknik evasi parser / eksploit 'Master Key'"));
+        rules::add(S_MED, "Archive", "Duplicate ZIP entry names", sys::cat(sys::utoa(g_zip.dup_names, false), " duplicate names: parser-evasion technique / 'Master Key' exploit"));
     }
     if (g_zip.odd_methods > 0)
     {
-        rules::add(S_MED, "Arsip", "Metode kompresi tidak standar", sys::cat(sys::utoa(g_zip.odd_methods, false), " entri bukan STORED/DEFLATE: bisa membuat tool analisis gagal"));
+        rules::add(S_MED, "Archive", "Non-standard compression method", sys::cat(sys::utoa(g_zip.odd_methods, false), " entries are neither STORED nor DEFLATE: can break analysis tools"));
     }
     if (g_zip.encrypted > 0)
     {
-        rules::add(S_HIGH, "Arsip", "Entri ZIP terenkripsi", sys::cat(sys::utoa(g_zip.encrypted, false), " entri memakai flag enkripsi (anti-analisis)"));
+        rules::add(S_HIGH, "Archive", "Encrypted ZIP entries", sys::cat(sys::utoa(g_zip.encrypted, false), " entries use the encryption flag (anti-analysis)"));
     }
     if (g_zip.count != g_zip.declared)
     {
-        rules::add(S_LOW, "Arsip", "Jumlah entri central directory tidak konsisten", sys::cat("EOCD menyatakan ", sys::utoa(g_zip.declared, false), ", terbaca ", sys::utoa(g_zip.count, false)));
+        rules::add(S_LOW, "Archive", "Inconsistent central directory entry count", sys::cat("EOCD declares ", sys::utoa(g_zip.declared, false), ", parsed ", sys::utoa(g_zip.count, false)));
     }
     if (!g_sig_v1 && !g_zip.sig_block)
     {
-        rules::add(S_MED, "Arsip", "APK tidak ditandatangani", "Tidak ada META-INF/*.RSA maupun APK Signing Block");
+        rules::add(S_MED, "Archive", "APK is not signed", "No META-INF/*.RSA and no APK Signing Block");
     }
     for (uint i = 0; i < g_npayloads; i++)
     {
@@ -274,38 +453,47 @@ fn void evaluate_components()
         if (sys::eq(p, "android.permission.BIND_ACCESSIBILITY_SERVICE"))
         {
             g_acc = true;
-            rules::add(S_HIGH, "Komponen", "AccessibilityService terdaftar", c.name);
+            rules::add(S_HIGH, "Component", "AccessibilityService registered", c.name);
         }
         else if (sys::eq(p, "android.permission.BIND_DEVICE_ADMIN"))
         {
             g_admin = true;
-            rules::add(S_HIGH, "Komponen", "Device Admin receiver terdaftar", c.name);
+            rules::add(S_HIGH, "Component", "Device Admin receiver registered", c.name);
         }
         else if (sys::eq(p, "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"))
         {
-            rules::add(S_HIGH, "Komponen", "NotificationListener terdaftar (baca semua notifikasi)", c.name);
+            g_notif = true;
+            rules::add(S_HIGH, "Component", "NotificationListener registered (reads all notifications)", c.name);
         }
         else if (sys::eq(p, "android.permission.BIND_INPUT_METHOD"))
         {
-            rules::add(S_MED, "Komponen", "Input Method (IME) kustom (potensi keylogger)", c.name);
+            rules::add(S_MED, "Component", "Custom Input Method (IME): potential keylogger", c.name);
         }
         else if (sys::eq(p, "android.permission.BIND_VPN_SERVICE"))
         {
-            rules::add(S_MED, "Komponen", "VpnService terdaftar (intersepsi lalu lintas)", c.name);
+            rules::add(S_MED, "Component", "VpnService registered (traffic interception)", c.name);
         }
 
+        bool boot_flagged = false;
         for (uint a = 0; a < c.nactions; a++)
         {
             String act = c.actions[a];
             if (sys::eq(act, "android.provider.Telephony.SMS_RECEIVED"))
             {
-                rules::add(S_HIGH, "Komponen", "Receiver SMS_RECEIVED", c.name);
-                if (c.prio >= 999) rules::add(S_MED, "Komponen", "Prioritas intent-filter SMS sangat tinggi", sys::cat(c.name, "  (priority ", sys::utoa(c.prio, false), ")"));
+                rules::add(S_HIGH, "Component", "SMS_RECEIVED receiver", c.name);
+                if (c.prio >= 999)
+                {
+                    rules::add(S_MED, "Component", "Very high SMS intent-filter priority", sys::cat(c.name, "  (priority ", sys::utoa(c.prio, false), ")"));
+                }
             }
             else if (sys::eq(act, "android.intent.action.BOOT_COMPLETED") || sys::eq(act, "android.intent.action.QUICKBOOT_POWERON"))
             {
                 g_boot = true;
-                rules::add(S_LOW, "Komponen", "Auto-start saat boot (persistence)", c.name);
+                if (!boot_flagged)
+                {
+                    rules::add(S_LOW, "Component", "Auto-start on boot (persistence)", c.name);
+                    boot_flagged = true;
+                }
             }
             else if (sys::eq(act, "android.app.action.DEVICE_ADMIN_ENABLED"))
             {
@@ -313,14 +501,14 @@ fn void evaluate_components()
             }
             else if (sys::eq(act, "android.intent.action.NEW_OUTGOING_CALL"))
             {
-                rules::add(S_MED, "Komponen", "Memantau panggilan keluar", c.name);
+                rules::add(S_MED, "Component", "Outgoing-call monitoring", c.name);
             }
         }
         if (sys::eq(c.exported, "true") && p.len == 0 && !c.launcher) exported_open++;
     }
     if (exported_open > 0)
     {
-        rules::add(S_INFO, "Manifest", "Komponen exported tanpa permission", sys::cat(sys::utoa(exported_open, false), " komponen dapat dipanggil aplikasi lain"));
+        rules::add(S_INFO, "Manifest", "Exported components without permission", sys::cat(sys::utoa(exported_open, false), " components callable by other apps"));
     }
 }
 
@@ -334,7 +522,7 @@ fn void evaluate_manifest()
         {
             if (sys::eq(g_man.perms[i], rules::PERM_RULES[r].name))
             {
-                rules::add(rules::PERM_RULES[r].sev, "Izin", g_man.perms[i], rules::PERM_RULES[r].why);
+                rules::add(rules::PERM_RULES[r].sev, "Permission", g_man.perms[i], rules::PERM_RULES[r].why);
                 if (rules::PERM_RULES[r].sev >= S_MED) serious++;
                 break;
             }
@@ -343,22 +531,22 @@ fn void evaluate_manifest()
     uint tsdk = sys::atou(g_man.target_sdk);
     if (tsdk > 0 && tsdk < 23 && serious >= 3)
     {
-        rules::add(S_MED, "Manifest", "targetSdkVersion lama (< 23)", sys::cat("target ", g_man.target_sdk, ": izin runtime dilewati, semua izin langsung diberikan saat instal"));
+        rules::add(S_MED, "Manifest", "Legacy targetSdkVersion (< 23)", sys::cat("target ", g_man.target_sdk, ": runtime permissions bypassed, everything is granted at install"));
     }
-    if (sys::eq(g_man.debuggable, "true")) rules::add(S_MED, "Manifest", "Aplikasi debuggable", "android:debuggable=true pada build rilis");
-    if (sys::eq(g_man.allow_backup, "true")) rules::add(S_LOW, "Manifest", "allowBackup aktif", "Data aplikasi dapat diekstrak lewat adb backup");
-    if (sys::eq(g_man.cleartext, "true")) rules::add(S_LOW, "Manifest", "Cleartext traffic diizinkan", "usesCleartextTraffic=true");
+    if (sys::eq(g_man.debuggable, "true")) rules::add(S_MED, "Manifest", "Debuggable application", "android:debuggable=true in a release build");
+    if (sys::eq(g_man.allow_backup, "true")) rules::add(S_LOW, "Manifest", "allowBackup enabled", "App data can be extracted via adb backup");
+    if (sys::eq(g_man.cleartext, "true")) rules::add(S_LOW, "Manifest", "Cleartext traffic allowed", "usesCleartextTraffic=true");
     if (!g_man.has_launcher && g_man.ncomps > 0 && g_man.nperms > 0)
     {
-        rules::add(S_MED, "Manifest", "Tidak ada activity LAUNCHER", "Aplikasi tanpa ikon: pola khas stub / dropper / stalkerware");
+        rules::add(S_MED, "Manifest", "No LAUNCHER activity", "App has no icon: typical of stubs, droppers and stalkerware");
     }
     if (g_man.anomalies > 0)
     {
-        rules::add(S_MED, "Manifest", "Manifest malformed / dikaburkan", sys::cat(sys::utoa(g_man.anomalies, false), " anomali (indeks string / ukuran chunk tidak valid)"));
+        rules::add(S_MED, "Manifest", "Malformed / obfuscated manifest", sys::cat(sys::utoa(g_man.anomalies, false), " anomalies (invalid string indices / chunk sizes)"));
     }
     if (g_man.obf_attrs > 0)
     {
-        rules::add(S_MED, "Manifest", "Nama atribut dikaburkan", sys::cat(sys::utoa(g_man.obf_attrs, false), " atribut dipulihkan via tabel resource-ID"));
+        rules::add(S_MED, "Manifest", "Obfuscated attribute names", sys::cat(sys::utoa(g_man.obf_attrs, false), " attributes recovered via the resource-ID table"));
     }
     evaluate_components();
 }
@@ -371,8 +559,8 @@ fn void evaluate_dex()
     for (uint i = 0; i < g_ndex; i++)
     {
         dex::DexInfo* d = &g_dex[i];
-        if (!d.adler_ok) rules::add(S_MED, "DEX", d.name, "Checksum Adler32 header tidak cocok: berkas dipatch setelah build atau dipak");
-        if (!d.size_ok) rules::add(S_LOW, "DEX", d.name, "file_size di header berbeda dari ukuran sebenarnya (data tambahan / terpotong)");
+        if (!d.adler_ok) rules::add(S_MED, "DEX", d.name, "Header Adler32 mismatch: file patched after build or packed");
+        if (!d.size_ok) rules::add(S_LOW, "DEX", d.name, "Header file_size differs from the real size (trailing data / truncated)");
         classes += d.nclasses;
         shortn += d.short_names;
         native += d.native_methods;
@@ -380,9 +568,21 @@ fn void evaluate_dex()
     if (classes >= 50)
     {
         uint pct = shortn * 100 / classes;
-        if (pct >= 60) rules::add(S_LOW, "DEX", "Identifier dikaburkan", sys::cat(sys::utoa(pct, false), "% nama kelas pendek (ProGuard/R8 atau obfuscator kustom)"));
+        if (pct >= 60) rules::add(S_LOW, "DEX", "Obfuscated identifiers", sys::cat(sys::utoa(pct, false), "% of class names are short (ProGuard/R8 or custom obfuscator)"));
     }
-    if (native > 0) rules::add(S_INFO, "DEX", "Metode native (JNI)", sys::cat(sys::utoa(native, false), " metode native di bytecode"));
+    if (native > 0) rules::add(S_INFO, "DEX", "Native (JNI) methods", sys::cat(sys::utoa(native, false), " native methods in bytecode"));
+
+    uint decoded = ioc_kind_count("Decoded");
+    uint payloads = ioc_kind_count("Payload:");
+    if (decoded > 0)
+    {
+        rules::add(S_MED, "Obfuscation", "Encoded strings decoded", sys::cat(sys::utoa(decoded, false), " pool strings were Base64 / hex / XOR encoded (see IOCs)"));
+    }
+    if (payloads > 0)
+    {
+        g_hidden_dex = true;
+        rules::add(S_HIGH, "Obfuscation", "Payload hidden in an encoded string", sys::cat(sys::utoa(payloads, false), " strings decode to DEX / ELF / ZIP content"));
+    }
 }
 
 fn void evaluate_apis()
@@ -393,7 +593,7 @@ fn void evaluate_apis()
         if (n == 0) continue;
         rules::ApiRule ar = rules::API_RULES[r];
         String title = sys::cat(sys::simple_class(ar.cls), ".", ar.name, "()");
-        String detail = sys::cat(ar.why, "  [", sys::utoa(n, true), " pemanggilan]");
+        String detail = sys::cat(ar.why, "  [", sys::utoa(n, true), " calls]");
         rules::add(ar.sev, ar.cat, title, detail);
     }
 }
@@ -413,27 +613,97 @@ fn void evaluate_profiles()
 
     if (sms_in && (sms_out || aborted))
     {
-        profile(S_HIGH, "SMS stealer / premium-SMS", "Izin & API SMS dikombinasikan: baca/cegat SMS masuk + kirim/blokir SMS");
+        profile(S_HIGH, "SMS stealer / premium-SMS", "SMS permissions and APIs combined: read/intercept incoming SMS + send/abort SMS");
     }
     if (has_perm("android.permission.SYSTEM_ALERT_WINDOW") && g_acc)
     {
-        profile(S_CRIT, "Banking trojan (overlay + accessibility)", "SYSTEM_ALERT_WINDOW + AccessibilityService: pola klasik overlay attack & auto-grant");
+        profile(S_CRIT, "Banking trojan (overlay + accessibility)", "SYSTEM_ALERT_WINDOW + AccessibilityService: classic overlay attack and auto-grant pattern");
     }
     if ((installer && (loader || g_hidden_apk)) || (loader && g_hidden_dex))
     {
-        profile(S_HIGH, "Dropper / loader payload", "Memuat/memasang kode tambahan (DexClassLoader / APK / DEX tersembunyi)");
+        profile(S_HIGH, "Dropper / payload loader", "Loads or installs extra code (DexClassLoader / embedded APK / hidden DEX)");
     }
     if (g_admin && locker)
     {
-        profile(S_HIGH, "Locker / ransomware-like", "Device Admin + API lock/wipe: mampu mengunci atau menghapus perangkat");
+        profile(S_HIGH, "Locker / ransomware-like", "Device Admin + lock/wipe APIs: can lock or erase the device");
     }
     if (has_perm("android.permission.RECORD_AUDIO") && (has_perm("android.permission.READ_CONTACTS") || has_perm("android.permission.ACCESS_FINE_LOCATION")) && g_boot)
     {
-        profile(S_MED, "Spyware / stalkerware", "Rekam audio + kontak/lokasi + auto-start saat boot");
+        profile(S_MED, "Spyware / stalkerware", "Audio recording + contacts/location + auto-start on boot");
     }
     if (g_ndex > 0 && classes < 40 && (loader || g_hidden_dex || g_hidden_apk))
     {
-        profile(S_HIGH, "Packer stub", "DEX utama sangat kecil dan memuat payload lain saat runtime");
+        profile(S_HIGH, "Packer stub", "Tiny main DEX that loads another payload at runtime");
+    }
+
+    uint bots = ioc_kind_count("Botnet:");
+    uint miners = ioc_kind_count("Cryptominer:");
+    uint ransom = ioc_kind_count("Ransom note") + ioc_kind_count("Ransom keyword");
+    uint rootstr = ioc_kind_count("Root:");
+    uint exfil = ioc_kind_count("Exfil/C2:");
+    uint udp = rules::api_count("Ljava/net/DatagramSocket;", "send");
+    uint socks = rules::api_count("Ljava/net/Socket;", "<init>");
+    uint shell = rules::api_count("Ljava/lang/Runtime;", "exec") + rules::api_count("Ljava/lang/ProcessBuilder;", "start");
+    uint cipher = rules::api_count("Ljavax/crypto/Cipher;", "getInstance");
+    bool netraw = udp > 0 || socks > 0;
+
+    if (g_acc && g_admin && (g_notif || g_boot))
+    {
+        profile(S_CRIT, "Accessibility-based spyware / RAT", "Accessibility + Device Admin + notifications/boot: screen control, OTP theft, hard to remove");
+    }
+    if (g_acc && sms_in)
+    {
+        profile(S_CRIT, "Banker / OTP stealer via Accessibility", "Accessibility + SMS read permission: grabs OTPs and drives banking apps");
+    }
+    if (bots > 0)
+    {
+        if (netraw || g_elf || shell > 0)
+        {
+            profile(S_CRIT, "IoT botnet (Mirai-like)", "Botnet strings (default credentials / DDoS) + raw networking, ELF, or shell execution");
+        }
+        else
+        {
+            profile(S_HIGH, "Possible botnet", "Botnet-style strings found, but no raw-network activity evidence");
+        }
+    }
+    else if (g_elf && netraw && shell > 0)
+    {
+        profile(S_HIGH, "Botnet / native loader", "ELF payload + raw sockets + shell execution");
+    }
+    if (miners > 0)
+    {
+        profile(S_HIGH, "Cryptominer / cryptojacker", "Mining pool / stratum strings found");
+    }
+    if (ransom > 0)
+    {
+        if (cipher > 0 || g_admin || has_perm("android.permission.MANAGE_EXTERNAL_STORAGE"))
+        {
+            profile(S_CRIT, "Ransomware / crypto-locker", "Ransom text + encryption / device admin / full storage access");
+        }
+        else
+        {
+            profile(S_HIGH, "Possible ransomware", "Ransom text found without clear encryption components");
+        }
+    }
+    if (rules::api_count("Landroid/content/ClipboardManager;", "setPrimaryClip") > 0 && rules::api_count("Landroid/content/ClipboardManager;", "getPrimaryClip") > 0)
+    {
+        profile(S_HIGH, "Clipper (crypto-address hijacker)", "Reads then overwrites the clipboard");
+    }
+    if (rootstr >= 2 && shell > 0 && (loader || g_elf))
+    {
+        profile(S_HIGH, "Root exploit / rooting trojan", "Many su/Magisk traces + shell execution + extra payload");
+    }
+    if (exfil > 0 && (has_perm("android.permission.READ_CONTACTS") || has_perm("android.permission.READ_SMS") || has_perm("android.permission.READ_CALL_LOG")))
+    {
+        profile(S_HIGH, "Info stealer / exfiltrator", "Exfiltration endpoint (Telegram/Discord/etc.) + personal-data permissions");
+    }
+    if (sms_out && !sms_in && has_perm("android.permission.SEND_SMS"))
+    {
+        profile(S_MED, "SMS trojan / premium-SMS", "Sends SMS without being able to read SMS: premium-rate fraud pattern");
+    }
+    if ((has_perm("android.permission.SYSTEM_ALERT_WINDOW") || has_perm("android.permission.USE_FULL_SCREEN_INTENT")) && g_boot && !sms_in)
+    {
+        profile(S_LOW, "Adware / PUA", "Overlay / full-screen + auto-start on boot: aggressive-ads pattern");
     }
 }
 
@@ -446,27 +716,51 @@ fn void evaluate()
     evaluate_profiles();
 }
 
-// ---- entry point analisis ----------------------------------------------------
+// ---- entry point ---------------------------------------------------------------------------
 
-fn bool run(char[] data, String path)
+fn bool run(char[] filedata, String path)
 {
     g_path = path;
-    g_size = data.len;
-    ui::step(sys::cat("Berkas dimuat (", sys::fmt_size(data.len), ")"));
-    g_sha = sha::sha256_hex(data);
-    ui::step("SHA-256 dihitung");
-    if (!zip::open(&g_zip, data))
+    g_size = filedata.len;
+    ui::step(sys::cat("File loaded (", sys::fmt_size(filedata.len), ")"));
+    g_sha = sha::sha256_hex(filedata);
+    ui::step("SHA-256 computed");
+
+    zip::Zip outer;
+    if (!zip::open(&outer, filedata))
     {
-        rules::add(S_HIGH, "Arsip", "Bukan ZIP/APK yang valid", g_zip.error);
+        g_zip = outer;
+        rules::add(S_HIGH, "Archive", "Not a valid ZIP/APK", outer.error);
         return false;
     }
+    if (zip::find(&outer, "AndroidManifest.xml") == null)
+    {
+        zip::ZipEntry* inner = pick_inner_apk(&outer);
+        if (inner != null)
+        {
+            char[] ib = fetch(&outer, inner, 768 * 1024 * 1024);
+            if (ib.len > 0)
+            {
+                zip::Zip innerzip;
+                if (zip::open(&innerzip, ib))
+                {
+                    g_bundle = true;
+                    g_inner_name = inner.name;
+                    g_inner_sha = sha::sha256_hex(ib);
+                    outer = innerzip;
+                    ui::step(sys::cat("Split bundle detected: unwrapped ", g_inner_name, " (", sys::utoa(g_bundle_total, false), " APKs inside)"));
+                }
+            }
+        }
+    }
+    g_zip = outer;
     g_zip_ok = true;
-    ui::step(sys::cat("Central directory ZIP dibaca (", sys::utoa(g_zip.count, true), " entri)"));
+    ui::step(sys::cat("ZIP central directory read (", sys::utoa(g_zip.count, true), " entries)"));
     scan_entries();
     parse_manifest();
     parse_dex_all();
     probe_payloads();
     evaluate();
-    ui::step("Heuristik & korelasi perilaku dievaluasi");
+    ui::step("Heuristics and behaviour correlation evaluated");
     return true;
 }

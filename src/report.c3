@@ -23,13 +23,19 @@ fn String short_perm(String p)
 
 fn void overview()
 {
-    ui::section("SAMPEL");
-    ui::kv("Berkas", analyzer::g_path);
-    ui::kv("Ukuran", sys::cat(sys::fmt_size(analyzer::g_size), "  (", sys::utoa(analyzer::g_size, true), " bytes)"));
+    ui::section("SAMPLE");
+    ui::kv("File", analyzer::g_path);
+    ui::kv("Size", sys::cat(sys::fmt_size(analyzer::g_size), "  (", sys::utoa(analyzer::g_size, true), " bytes)"));
     ui::kvc("SHA-256", ui::C_ACCENT, analyzer::g_sha);
+    if (analyzer::g_bundle)
+    {
+        ui::kvc("Container", ui::C_VIOLET, sys::cat("Split bundle (XAPK / APKS)  ·  ", sys::utoa(analyzer::g_bundle_total, false), " APKs inside"));
+        ui::kv("Analyzing", analyzer::g_inner_name);
+        ui::kvc("APK SHA-256", ui::C_ACCENT, analyzer::g_inner_sha);
+    }
     if (analyzer::g_zip_ok)
     {
-        ui::kv("Arsip", sys::cat(sys::utoa(analyzer::g_zip.count, true), " entri  ·  ", sys::utoa(analyzer::g_ndex, false), " DEX  ·  ", sys::utoa(analyzer::g_nso, false), " lib native"));
+        ui::kv("Archive", sys::cat(sys::utoa(analyzer::g_zip.count, true), " entries  ·  ", sys::utoa(analyzer::g_ndex, false), " DEX  ·  ", sys::utoa(analyzer::g_nso, false), " native libs"));
         if (analyzer::g_nabis > 0)
         {
             String abis = "";
@@ -40,12 +46,12 @@ fn void overview()
             }
             ui::kv("ABI", abis);
         }
-        String sig = "tidak ditemukan";
+        String sig = "not found";
         int c = ui::C_WARN;
         if (analyzer::g_sig_v1 && analyzer::g_zip.sig_block) { sig = "v1 (JAR) + v2/v3 (APK Signing Block)"; c = ui::C_GOOD; }
-        else if (analyzer::g_sig_v1) { sig = "v1 (JAR) saja"; c = ui::C_TEXT; }
+        else if (analyzer::g_sig_v1) { sig = "v1 (JAR) only"; c = ui::C_TEXT; }
         else if (analyzer::g_zip.sig_block) { sig = "v2/v3 (APK Signing Block)"; c = ui::C_GOOD; }
-        ui::kvc("Tanda tangan", c, sys::cat(sig, "   (keberadaan saja, tidak diverifikasi)"));
+        ui::kvc("Signature", c, sys::cat(sig, "   (presence only, not verified)"));
     }
     ui::endcap();
 }
@@ -57,20 +63,20 @@ fn void manifest()
     if (!m.ok)
     {
         ui::bar();
-        ui::put(ui::C_BAD, "Manifest tidak dapat didekode (rusak / dikaburkan)");
+        ui::put(ui::C_BAD, "Manifest could not be decoded (corrupt / obfuscated)");
         ui::nl();
         ui::endcap();
         return;
     }
     ui::kvc("Package", ui::C_ACCENT, dash(m.package));
-    ui::kv("Versi", sys::cat(dash(m.version_name), "  (code ", dash(m.version_code), ")"));
+    ui::kv("Version", sys::cat(dash(m.version_name), "  (code ", dash(m.version_code), ")"));
     ui::kv("SDK", sys::cat("min ", dash(m.min_sdk), "  ·  target ", dash(m.target_sdk)));
-    ui::kv("Aplikasi", sys::cat(dash(m.app_name), "   label: ", dash(m.app_label)));
+    ui::kv("Application", sys::cat(dash(m.app_name), "   label: ", dash(m.app_label)));
     int fc = ui::C_TEXT;
     if (sys::eq(m.debuggable, "true")) fc = ui::C_WARN;
-    ui::kvc("Flag", fc, sys::cat("debuggable=", dash(m.debuggable), "  ·  allowBackup=", dash(m.allow_backup), "  ·  cleartext=", dash(m.cleartext)));
+    ui::kvc("Flags", fc, sys::cat("debuggable=", dash(m.debuggable), "  ·  allowBackup=", dash(m.allow_backup), "  ·  cleartext=", dash(m.cleartext)));
 
-    ui::sub(sys::cat("IZIN (", sys::utoa(m.nperms, false), ")"));
+    ui::sub(sys::cat("PERMISSIONS (", sys::utoa(m.nperms, false), ")"));
     bool* matched = (bool*)sys::alloc((usz)m.nperms + 1);
     for (int s = 4; s >= 0; s--)
     {
@@ -102,7 +108,7 @@ fn void manifest()
     if (nother > 0)
     {
         ui::bar();
-        ui::put(ui::C_DIM, sys::clean(sys::cat("+", sys::utoa(nother, false), " izin lain: ", others), ui::WIDTH - 5));
+        ui::put(ui::C_DIM, sys::clean(sys::cat("+", sys::utoa(nother, false), " other permissions: ", others), ui::WIDTH - 5));
         ui::nl();
     }
 
@@ -115,7 +121,7 @@ fn void manifest()
         else if (sys::eq(k, "receiver")) { nr++; }
         else { np++; }
     }
-    ui::sub(sys::cat("KOMPONEN  activity ", sys::utoa(na, false), "  ·  service ", sys::utoa(ns, false), "  ·  receiver ", sys::utoa(nr, false), "  ·  provider ", sys::utoa(np, false)));
+    ui::sub(sys::cat("COMPONENTS  activity ", sys::utoa(na, false), "  ·  service ", sys::utoa(ns, false), "  ·  receiver ", sys::utoa(nr, false), "  ·  provider ", sys::utoa(np, false)));
     uint shown = 0;
     uint hidden = 0;
     for (uint i = 0; i < m.ncomps; i++)
@@ -139,7 +145,7 @@ fn void manifest()
     if (hidden > 0)
     {
         ui::bar();
-        ui::put(ui::C_DIM, sys::cat("└─ +", sys::utoa(hidden, false), " komponen lain (gunakan --manifest untuk dump lengkap)"));
+        ui::put(ui::C_DIM, sys::cat("└─ +", sys::utoa(hidden, false), " more components (use --manifest for the full dump)"));
         ui::nl();
     }
     ui::endcap();
@@ -150,17 +156,17 @@ fn void dex_section()
     ui::section("DEX BYTECODE");
     if (analyzer::g_ndex == 0)
     {
-        ui::note("Tidak ada classes*.dex yang berhasil dianalisis.");
+        ui::note("No classes*.dex could be analyzed.");
         ui::endcap();
         return;
     }
     ui::bar();
-    ui::cell(ui::C_DIM, "BERKAS", 14);
+    ui::cell(ui::C_DIM, "FILE", 14);
     ui::cell(ui::C_DIM, "VER", 5);
-    ui::cellr(ui::C_DIM, "UKURAN", 10);
-    ui::cellr(ui::C_DIM, "KELAS", 9);
-    ui::cellr(ui::C_DIM, "METODE", 9);
-    ui::cellr(ui::C_DIM, "STRING", 9);
+    ui::cellr(ui::C_DIM, "SIZE", 10);
+    ui::cellr(ui::C_DIM, "CLASSES", 9);
+    ui::cellr(ui::C_DIM, "METHODS", 9);
+    ui::cellr(ui::C_DIM, "STRINGS", 9);
     io::print("   ");
     ui::cell(ui::C_DIM, "CHECKSUM", 8);
     ui::nl();
@@ -177,28 +183,28 @@ fn void dex_section()
         ui::cellr(ui::C_TEXT, sys::utoa(d.nstrings, true), 9);
         io::print("   ");
         if (d.adler_ok) { ui::put(ui::C_GOOD, "✔ valid"); }
-        else { ui::put(ui::C_BAD, "✘ rusak"); }
+        else { ui::put(ui::C_BAD, "✘ invalid"); }
         ui::nl();
         insn += d.insn_units; inv += d.invokes; code += d.methods_with_code;
         native += d.native_methods; classes += d.nclasses; shortn += d.short_names;
     }
     ui::gap();
-    ui::kv("Bytecode", sys::cat(sys::utoa(code, true), " metode berkode  ·  ", sys::utoa(insn, true), " code-unit  ·  ", sys::utoa(inv, true), " invoke"));
-    ui::kv("Native", sys::cat(sys::utoa(native, true), " metode native (JNI)"));
+    ui::kv("Bytecode", sys::cat(sys::utoa(code, true), " methods with code  ·  ", sys::utoa(insn, true), " code units  ·  ", sys::utoa(inv, true), " invoke"));
+    ui::kv("Native", sys::cat(sys::utoa(native, true), " native (JNI) methods"));
     uint pct = 0;
     if (classes > 0) pct = shortn * 100 / classes;
     ui::bar();
     ui::cell(ui::C_DIM, "Obfuscation", 13);
     ui::gauge(pct, 20);
     io::print("  ");
-    ui::put(ui::C_TEXT, sys::cat(sys::utoa(pct, false), "% nama kelas pendek"));
+    ui::put(ui::C_TEXT, sys::cat(sys::utoa(pct, false), "% short class names"));
     ui::nl();
     ui::endcap();
 }
 
 fn void api_section()
 {
-    ui::section("API SENSITIF  (xref dari bytecode)");
+    ui::section("SENSITIVE APIs  (xref from bytecode)");
     bool found_any = false;
     for (int s = 4; s >= 0; s--)
     {
@@ -212,10 +218,10 @@ fn void api_section()
                 ui::bar();
                 ui::cell(ui::C_DIM, "SEV", 7);
                 ui::cell(ui::C_DIM, "API", 34);
-                ui::cell(ui::C_DIM, "KATEGORI", 14);
-                ui::cellr(ui::C_DIM, "CALL", 6);
+                ui::cell(ui::C_DIM, "CATEGORY", 14);
+                ui::cellr(ui::C_DIM, "CALLS", 6);
                 io::print("  ");
-                ui::cell(ui::C_DIM, "PEMANGGIL PERTAMA", 20);
+                ui::cell(ui::C_DIM, "FIRST CALLER", 20);
                 ui::nl();
             }
             found_any = true;
@@ -230,16 +236,16 @@ fn void api_section()
             ui::nl();
         }
     }
-    if (!found_any) ui::note("Tidak ada pemanggilan API sensitif terdeteksi di bytecode.");
+    if (!found_any) ui::note("No sensitive API calls detected in bytecode.");
     ui::endcap();
 }
 
 fn void ioc_section(bool all)
 {
-    ui::section("INDIKATOR / IOC  (string pool DEX)");
+    ui::section("INDICATORS / IOCs  (DEX string pool)");
     if (rules::g_nioc == 0)
     {
-        ui::note("Tidak ada IOC menonjol.");
+        ui::note("No notable IOCs.");
         ui::endcap();
         return;
     }
@@ -261,13 +267,13 @@ fn void ioc_section(bool all)
             ui::nl();
         }
     }
-    ui::note(sys::cat("total ", sys::utoa(rules::g_ioc_total, true), " IOC ditemukan  ·  ", sys::utoa(rules::g_url_total, true), " URL.  Gunakan --strings untuk daftar lengkap."));
+    ui::note(sys::cat("total ", sys::utoa(rules::g_ioc_total, true), " IOCs found  ·  ", sys::utoa(rules::g_url_total, true), " URLs.  Use --strings for the full list."));
     ui::endcap();
 }
 
 fn void findings_section()
 {
-    ui::section("TEMUAN");
+    ui::section("FINDINGS");
     for (int s = 4; s >= 0; s--)
     {
         for (uint i = 0; i < rules::g_nfind; i++)
@@ -277,7 +283,7 @@ fn void findings_section()
             ui::bar();
             ui::badge(s);
             io::print(" ");
-            ui::cell(ui::C_VIOLET, f.cat, 12);
+            ui::cell(ui::C_VIOLET, f.cat, 15);
             ui::put(ui::C_TEXT, sys::clean(f.title, ui::WIDTH - 26));
             ui::nl();
             if (f.detail.len > 0)
@@ -289,16 +295,16 @@ fn void findings_section()
             }
         }
     }
-    if (rules::g_nfind == 0) ui::note("Tidak ada temuan.");
+    if (rules::g_nfind == 0) ui::note("No findings.");
     ui::endcap();
 }
 
 fn void verdict_section()
 {
     uint sc = rules::score();
-    ui::section("VONIS");
+    ui::section("VERDICT");
     ui::bar();
-    ui::cell(ui::C_DIM, "Skor risiko", 13);
+    ui::cell(ui::C_DIM, "Risk score", 13);
     ui::gauge(sc, 30);
     io::print("  ");
     int c = ui::C_GOOD;
@@ -308,7 +314,7 @@ fn void verdict_section()
     ui::bold();
     ui::put(c, sys::cat(sys::utoa(sc, false), "/100  ", rules::verdict(sc)));
     ui::nl();
-    ui::kv("Temuan", sys::cat(sys::utoa(rules::count_sev(4), false), " critical  ·  ", sys::utoa(rules::count_sev(3), false), " high  ·  ", sys::utoa(rules::count_sev(2), false), " medium  ·  ", sys::utoa(rules::count_sev(1), false), " low  ·  ", sys::utoa(rules::count_sev(0), false), " info"));
+    ui::kv("Findings", sys::cat(sys::utoa(rules::count_sev(4), false), " critical  ·  ", sys::utoa(rules::count_sev(3), false), " high  ·  ", sys::utoa(rules::count_sev(2), false), " medium  ·  ", sys::utoa(rules::count_sev(1), false), " low  ·  ", sys::utoa(rules::count_sev(0), false), " info"));
     if (analyzer::g_nprofiles > 0)
     {
         String ps = "";
@@ -317,10 +323,33 @@ fn void verdict_section()
             if (i > 0) ps = sys::cat(ps, "  ▸ ");
             ps = sys::cat(ps, analyzer::g_profiles[i]);
         }
-        ui::kvc("Profil", ui::C_CRIT, sys::cat("▸ ", ps));
+        ui::kvc("Profiles", ui::C_CRIT, sys::cat("▸ ", ps));
     }
+    String kelas = "no malware profile detected";
+    int kc = ui::C_GOOD;
+    if (analyzer::g_profile_max >= 4)
+    {
+        kelas = "CRITICAL";
+        kc = ui::C_CRIT;
+    }
+    else if (analyzer::g_profile_max == 3)
+    {
+        kelas = "HIGH";
+        kc = ui::C_BAD;
+    }
+    else if (analyzer::g_profile_max == 2)
+    {
+        kelas = "MEDIUM";
+        kc = ui::C_WARN;
+    }
+    else if (analyzer::g_profile_max >= 0)
+    {
+        kelas = "LOW";
+        kc = ui::C_ACCENT;
+    }
+    ui::kvc("Threat class", kc, kelas);
     ui::gap();
-    ui::note("Heuristik statis: skor tinggi = indikator kuat, bukan vonis final. Verifikasi manual / sandbox disarankan.");
+    ui::note("Static heuristics: a high score is a strong indicator, not a final verdict. Manual review / sandboxing recommended.");
     ui::endcap();
 }
 

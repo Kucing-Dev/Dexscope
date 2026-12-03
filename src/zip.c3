@@ -28,7 +28,7 @@ struct Zip
     uint dup_names;       // entri bernama sama (teknik evasi parser)
     uint odd_methods;     // metode kompresi bukan 0/8
     uint encrypted;       // entri terenkripsi
-    uint bad_headers;     // local header tidak cocok
+    uint bad_headers;     // local header mismatch
     String error;
 }
 
@@ -43,7 +43,7 @@ fn bool open(Zip* z, char[] data)
     z.data = data;
     if (data.len < 22)
     {
-        z.error = "Berkas terlalu kecil untuk menjadi ZIP/APK";
+        z.error = "File is too small to be a ZIP/APK";
         return false;
     }
     usz lowest = 0;
@@ -62,7 +62,7 @@ fn bool open(Zip* z, char[] data)
     }
     if (!found)
     {
-        z.error = "End-of-central-directory (EOCD) tidak ditemukan";
+        z.error = "End-of-central-directory (EOCD) record not found";
         return false;
     }
     uint total = sys::rd16(data, pos + 10);
@@ -71,7 +71,7 @@ fn bool open(Zip* z, char[] data)
     z.cd_offset = cdoff;
     if (cdoff >= data.len)
     {
-        z.error = "Offset central directory di luar berkas";
+        z.error = "Central directory offset is outside the file";
         return false;
     }
     z.entries = (ZipEntry*)sys::alloc((usz)(total + 1) * entry_size());
