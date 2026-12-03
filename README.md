@@ -1,5 +1,7 @@
 <div align="center">
 
+<img width="120" height="120" alt="dexscope-icon" src="https://github.com/user-attachments/assets/3d669992-0003-4dd7-a446-0a266f7ac7aa" />
+
 # dexscope
 
 **Android DEX Bytecode & Manifest Inspector, written in pure C3**
