@@ -6,7 +6,7 @@
 
 **Android DEX Bytecode & Manifest Inspector, written in pure C3**
 
-Static malware triage for APKs with no JVM, no apktool, and no Java tooling.
+<!--Static malware triage for APKs with no JVM, no apktool, and no Java tooling.-->
 
 ![Language](https://img.shields.io/badge/language-C3-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20-lightgrey)
