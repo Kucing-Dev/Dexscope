@@ -4,7 +4,7 @@
 
 # dexscope
 
-**Android DEX Bytecode & Manifest Inspector, written in pure C3**
+**Android DEX Bytecode & Manifest Inspector**
 
 <!--Static malware triage for APKs with no JVM, no apktool, and no Java tooling.-->
 
