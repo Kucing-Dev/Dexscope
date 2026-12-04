@@ -217,6 +217,4 @@ dexscope is intended for security research, incident response, and education.
 Issues and pull requests are welcome. Useful contributions include new detection rules, support for
 additional bundle formats, improved obfuscation handling, and test samples that are safe to share.
 
-## License
 
-Add a `LICENSE` file before publishing. MIT is a common choice for tools like this.
